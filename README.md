@@ -6,7 +6,7 @@
 
 ## Why
 
-When RAM and swap both pass 90%, `systemd-oomd` kills the whole Herdr server cgroup, and every pane with it. A few parallel `cargo`, `zig`, `blender`, `bun` or `npm` runs started by agents are enough to get there. This queue makes heavy commands wait until enough memory is free, then runs each one in its own capped transient systemd scope under `ally-jobs.slice`. Agents themselves are never moved, limited or killed.
+When RAM and swap both pass 90%, `systemd-oomd` kills the whole Herdr server cgroup, and every pane with it. A few parallel `cargo`, `zig`, `blender`, `bun` or `npm` runs started by agents are enough to get there. This queue makes heavy commands wait until enough memory is free, then runs each one in its own capped transient systemd scope under `herdr-jobs.slice`. Agents themselves are never moved, limited or killed.
 
 The queue works without the Herdr server and without a daemon: every hooked command calls `jobq.py` itself.
 
@@ -20,12 +20,12 @@ The queue works without the Herdr server and without a daemon: every hooked comm
 
 ## Requirements
 
-Linux with cgroup v2, a systemd user manager and `busctl`, `/usr/bin/python3` 3.9 or newer, `~/.local/bin` ahead of the hooked tools in `PATH`, and Herdr 0.9.5 or newer for the popup. Commands are queued automatically only inside `herdr.service` or `herdr-live.scope`; elsewhere the shims run the real command directly.
+Linux with cgroup v2, a systemd user manager and `busctl`, `/usr/bin/python3` 3.9 or newer, `~/.local/bin` ahead of the hooked tools in `PATH`, and Herdr 0.9.5 or newer for the popup. Commands are queued automatically only inside Herdr panes (`HERDR_ENV=1`); elsewhere the shims run the real command directly.
 
-`ally-jobs.slice` needs no setup, but without a limit the jobs together may use all of the memory. To limit their total:
+`herdr-jobs.slice` needs no setup, but without a limit the jobs together may use all of the memory. To limit their total:
 
 ```sh
-systemctl --user set-property ally-jobs.slice MemoryMax=12G MemorySwapMax=6G
+systemctl --user set-property herdr-jobs.slice MemoryMax=12G MemorySwapMax=6G
 ```
 
 ## Install
@@ -59,7 +59,7 @@ Only the heavy subcommands of these tools go through the queue:
 - `bun` (test, build, run, install, add, ci)
 - `npm` (run, test, ci, install, add)
 
-Not hooked: `npx` and `./gradlew`. Wrap any other command yourself:
+Not hooked: `npx`, `./gradlew`, and tools from nvm or fnm, which switch versions through `PATH`. Wrap any other command yourself:
 
 ```sh
 jobq run --est 3G -- ./gradlew assembleDebug
@@ -93,6 +93,7 @@ host_reserve = "2G"   # memory kept free for the host and the agents
 wait = 240            # seconds to wait before giving up (exit code 75)
 swap_limit = 75       # percent of swap in use; above it only jobs with ample room start
 small = "512M"        # jobs with an estimate up to this may pass larger waiting jobs
+slice = "herdr-jobs.slice"  # systemd user slice that holds the jobs
 
 [tools.cargo]
 est = "3G"

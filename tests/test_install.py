@@ -109,6 +109,21 @@ class InstallTests(unittest.TestCase):
         self.assert_tool("cargo", ("build", "two words", ""), False, JOBQ_BYPASS="1")
         self.assertFalse(os.path.lexists(self.bin / "blender"))
 
+    def test_bunx_link_still_runs_bunx(self):
+        (self.bin / "bunx").symlink_to("bun")
+        self.install("install")
+        result = self.command("bunx", "test", "two words", "")
+        self.assertEqual(json.loads(result.stdout)["args"], ["x", "test", "two words", ""])
+
+    def test_version_managed_tool_is_left_alone(self):
+        versioned = self.home / ".nvm" / "bin"
+        versioned.mkdir(parents=True)
+        self.make_tool(versioned / "npm", 0o755)
+        self.env["PATH"] = os.pathsep.join((str(self.bin), str(versioned), self.env["PATH"]))
+        self.install("install")
+        self.assertFalse(os.path.lexists(self.bin / "npm"))
+        self.assert_tool("npm", ("install",), False)
+
     def test_reinstall_and_uninstall_preserve_originals(self):
         originals = self.files()
         self.install("install")

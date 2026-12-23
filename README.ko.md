@@ -6,7 +6,7 @@
 
 ## 만든 이유
 
-RAM과 스왑이 모두 90%를 넘으면 `systemd-oomd`가 Herdr 서버 cgroup 전체를 종료하고, 모든 패널이 함께 사라집니다. 에이전트가 `cargo`, `zig`, `blender`, `bun`, `npm`을 동시에 몇 개만 실행해도 이 상태에 이를 수 있습니다. 이 대기열은 무거운 명령이 메모리가 충분해질 때까지 기다리게 하고, 실행할 때는 `ally-jobs.slice` 아래의 메모리 상한이 있는 임시 systemd scope에서 실행합니다. 메모리가 충분하면 여러 작업을 동시에 실행합니다. 에이전트 자체는 이동하거나 제한하거나 종료하지 않습니다.
+RAM과 스왑이 모두 90%를 넘으면 `systemd-oomd`가 Herdr 서버 cgroup 전체를 종료하고, 모든 패널이 함께 사라집니다. 에이전트가 `cargo`, `zig`, `blender`, `bun`, `npm`을 동시에 몇 개만 실행해도 이 상태에 이를 수 있습니다. 이 대기열은 무거운 명령이 메모리가 충분해질 때까지 기다리게 하고, 실행할 때는 `herdr-jobs.slice` 아래의 메모리 상한이 있는 임시 systemd scope에서 실행합니다. 메모리가 충분하면 여러 작업을 동시에 실행합니다. 에이전트 자체는 이동하거나 제한하거나 종료하지 않습니다.
 
 대기열은 Herdr 서버나 상주 프로세스 없이 동작합니다. 연결된 명령이 직접 `jobq.py`를 호출합니다.
 
@@ -20,12 +20,12 @@ RAM과 스왑이 모두 90%를 넘으면 `systemd-oomd`가 Herdr 서버 cgroup �
 
 ## 필요한 환경
 
-cgroup v2와 systemd 사용자 관리자, `busctl`을 쓰는 Linux, `/usr/bin/python3` 3.9 이상이 필요합니다. `PATH`에서 `~/.local/bin`이 연결할 도구보다 앞에 있어야 하며, 팝업에는 Herdr 0.9.5 이상이 필요합니다. 명령은 `herdr.service`나 `herdr-live.scope` 안에서 실행할 때만 자동으로 대기열을 거칩니다. 그 밖에서는 실제 명령을 바로 실행합니다.
+cgroup v2와 systemd 사용자 관리자, `busctl`을 쓰는 Linux, `/usr/bin/python3` 3.9 이상이 필요합니다. `PATH`에서 `~/.local/bin`이 연결할 도구보다 앞에 있어야 하며, 팝업에는 Herdr 0.9.5 이상이 필요합니다. 명령은 Herdr 패널(`HERDR_ENV=1`) 안에서 실행할 때만 자동으로 대기열을 거칩니다. 그 밖에서는 실제 명령을 바로 실행합니다.
 
-`ally-jobs.slice`는 미리 만들지 않아도 됩니다. 다만 한도가 없으면 작업들이 전체 메모리를 모두 쓸 수 있습니다. 작업 전체의 합계를 제한하려면 다음 명령을 실행합니다.
+`herdr-jobs.slice`는 미리 만들지 않아도 됩니다. 다만 한도가 없으면 작업들이 전체 메모리를 모두 쓸 수 있습니다. 작업 전체의 합계를 제한하려면 다음 명령을 실행합니다.
 
 ```sh
-systemctl --user set-property ally-jobs.slice MemoryMax=12G MemorySwapMax=6G
+systemctl --user set-property herdr-jobs.slice MemoryMax=12G MemorySwapMax=6G
 ```
 
 ## 설치
@@ -59,7 +59,7 @@ description = "job queue"
 - `bun` (test, build, run, install, add, ci)
 - `npm` (run, test, ci, install, add)
 
-`npx`와 `./gradlew`는 연결되지 않습니다. 그 밖의 명령은 직접 감쌉니다.
+nvm이나 fnm으로 설치한 도구는 `PATH`로 버전을 바꾸므로 연결하지 않습니다. `npx`와 `./gradlew`는 연결되지 않습니다. 그 밖의 명령은 직접 감쌉니다.
 
 ```sh
 jobq run --est 3G -- ./gradlew assembleDebug
@@ -93,6 +93,7 @@ host_reserve = "2G"   # 호스트와 에이전트를 위해 비워 두는 메모
 wait = 240            # 포기하기까지 기다리는 시간(초), 포기하면 종료 코드 75
 swap_limit = 75       # 스왑 사용률(%)이 이 값 이상이면 여유가 클 때만 시작함
 small = "512M"        # 예상치가 이 값 이하인 작업은 먼저 시작할 수 있음
+slice = "herdr-jobs.slice"  # 작업을 모아 두는 systemd 사용자 slice
 
 [tools.cargo]
 est = "3G"

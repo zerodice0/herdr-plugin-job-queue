@@ -12,6 +12,8 @@ import tempfile
 
 TOOLS = ("cargo", "zig", "bun", "npm", "blender", "jobq")
 MARKER = "# herdr-job-queue: managed shim"
+# These managers switch versions through PATH, which a shim with a fixed path would break.
+VERSION_MANAGERS = {"nvm", ".nvm", "fnm", ".fnm", "fnm_multishells"}
 SOURCE = Path(__file__).resolve().parent
 BIN = Path(os.environ.get("JOBQ_BIN_DIR", "~/.local/bin")).expanduser().resolve()
 LIB = Path(os.environ.get("JOBQ_LIB_DIR", "~/.local/lib/herdr-job-queue")).expanduser().resolve()
@@ -89,6 +91,8 @@ def discover(tool, dest):
     real = find_real(tool)
     if real is None:
         return None
+    if VERSION_MANAGERS.intersection(real.parts):
+        return {"kind": "versioned", "real": str(real)}
     if not BIN.is_dir() or not real.parent.samefile(BIN):
         if os.path.lexists(dest):
             raise InstallError(f"기존 파일을 덮어쓰지 않습니다: {dest}")
@@ -119,6 +123,8 @@ def install_one(tool, entries, template, dry_run):
     entry = old if old is not None else discover(tool, dest)
     if entry is None:
         return "PATH에서 실행 파일을 찾지 못해 건너뜁니다."
+    if entry["kind"] == "versioned":
+        return f"버전 관리 도구가 경로를 바꾸므로 연결하지 않습니다: {entry['real']}"
 
     if entry["kind"] == "binary":
         backup = Path(entry["real"])

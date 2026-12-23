@@ -64,10 +64,10 @@ class QueueSandbox(unittest.TestCase):
         self.config.write_text(CONFIG, encoding="utf-8")
         self.meminfo = self.root / "meminfo"
         self.slice = f"jobqtest{os.getpid()}x{uuid.uuid4().hex[:8]}.slice"
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("JOBQ_")}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("JOBQ_", "HERDR_"))}
         self.env.update(JOBQ_STATE_DIR=str(self.state), JOBQ_CONFIG=str(self.config),
                         JOBQ_MEMINFO=str(self.meminfo), JOBQ_SLICE=self.slice,
-                        JOBQ_CAPTURE="jobq-test-uncaptured.service", HERDR_PANE_ID="queue-test-pane")
+                        HERDR_PANE_ID="queue-test-pane")
         self.set_memory(256)
         self.children = []
 
@@ -166,7 +166,7 @@ class QueueSandbox(unittest.TestCase):
 
 
 class QueueFallbackTests(QueueSandbox):
-    def test_auto_outside_capture_does_not_queue(self):
+    def test_auto_outside_herdr_does_not_queue(self):
         self.set_memory(0)
         self.cli("pause")
         result = self.cli("run", "--auto", "cargo", "--wait", "1", "--",
@@ -398,7 +398,7 @@ class QueueScopeTests(QueueSandbox):
         self.ready(base)
         child.terminate()
         self.finish(child, 42)
-        self.assertEqual(base.with_suffix(".signal").read_text(), str(signal.SIGTERM))
+        self.assertEqual(int(base.with_suffix(".signal").read_text()), signal.SIGTERM)
 
     def test_nested_run_does_not_wait_for_another_slot(self):
         base = self.root / "outer"
@@ -443,14 +443,16 @@ class QueueScopeTests(QueueSandbox):
         self.cli("resume")
         self.finish(second)
 
-    def test_auto_inside_capture_queues(self):
-        path = next((line.split(":", 2)[2] for line in Path("/proc/self/cgroup").read_text().splitlines()
-                     if line.startswith("0::")), "")
-        parts = Path(path).parts
-        if not parts or parts[-1] == "/":
-            self.skipTest("Test process has no named cgroup component to capture")
+    @unittest.skipUnless(HAS_TOML, "Reading the config needs tomllib")
+    def test_slice_name_comes_from_the_config(self):
+        self.config.write_text(f'{CONFIG}slice = "{self.slice}"\n', encoding="utf-8")
+        del self.env["JOBQ_SLICE"]
+        result = self.cli("run", "--est", "64M", "--", "cat", "/proc/self/cgroup")
+        self.assertIn(f"/{self.slice}/jobq-", result.stdout)
+
+    def test_auto_inside_herdr_queues(self):
         self.cli("pause")
-        child, base = self.start_hold("captured", auto="cargo", env={"JOBQ_CAPTURE": parts[-1]})
+        child, base = self.start_hold("captured", auto="cargo", env={"HERDR_ENV": "1"})
         self.job("waiting", "captured")
         self.assertFalse(base.with_suffix(".ready").exists())
         self.cli("resume")

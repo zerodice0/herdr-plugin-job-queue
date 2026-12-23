@@ -5,6 +5,9 @@ tool=@TOOL@
 real=@REAL@
 jobq=@JOBQ@
 
+# A bunx link next to bun now leads here, and bun picks bunx by its name.
+case "$tool:${0##*/}" in bun:bunx) exec "$real" x "$@" ;; esac
+
 is_heavy() {
     case "$tool" in
         blender)

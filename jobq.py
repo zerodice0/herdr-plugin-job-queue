@@ -194,7 +194,7 @@ def scope_name(job):
 
 
 class Budget:
-    def __init__(self, name, groups):
+    def __init__(self, groups):
         config_path = Path(os.environ.get('JOBQ_CONFIG') or
                            Path.home() / '.config/herdr/plugins/config' / PLUGIN / 'config.toml').expanduser()
         self.config = {}
@@ -209,7 +209,8 @@ class Budget:
         self.swap_limit = number(self.config.get('swap_limit', 75), '스왑 사용률 한도')
         if self.swap_limit > 100:
             raise ValueError('스왑 사용률 한도는 0~100이어야 합니다.')
-        if not name.endswith('.slice') or '/' in name:
+        name = os.environ.get('JOBQ_SLICE') or self.config.get('slice', 'herdr-jobs.slice')
+        if not isinstance(name, str) or not name.endswith('.slice') or '/' in name:
             raise ValueError(f'슬라이스 이름이 올바르지 않습니다: {name}')
         self.name = name
         self.configured_max = None
@@ -296,13 +297,9 @@ class Budget:
         return min(estimate, cap, slice_max * 4 // 5), cap
 
 
-def slice_name():
-    return os.environ.get('JOBQ_SLICE', 'ally-jobs.slice')
-
-
 def snapshot():
     state = State()
-    budget = Budget(slice_name(), cgroup_paths())
+    budget = Budget(cgroup_paths())
     with state.locked():
         jobs = state.tickets()
         paused = state.paused()
@@ -439,13 +436,21 @@ def move_to_scope(job, budget):
     name = scope_name(job)
     # systemd rejects a description with invalid UTF-8 or control characters.
     title = ''.join(c if c.isprintable() else ' ' for c in job['label'] or job['command'])[:80]
-    request = ['busctl', '--user', 'call', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1',
-               'org.freedesktop.systemd1.Manager', 'StartTransientUnit', 'ssa(sv)a(sa(sv))', name, 'fail', '7',
-               'PIDs', 'au', '1', str(job['pid']), 'Slice', 's', budget.name,
-               'Description', 's', f'jobq: {title}', 'MemoryMax', 't', str(job['max']),
-               'MemorySwapMax', 't', str(min(2 * GIB, job['max'] // 2)), 'OOMPolicy', 's', 'continue',
-               'CollectMode', 's', 'inactive-or-failed', '0']
-    subprocess.run(request, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=True)
+    properties = ['PIDs', 'au', '1', str(job['pid']), 'Slice', 's', budget.name,
+                  'Description', 's', f'jobq: {title}', 'MemoryMax', 't', str(job['max']),
+                  'MemorySwapMax', 't', str(min(2 * GIB, job['max'] // 2)),
+                  'CollectMode', 's', 'inactive-or-failed']
+
+    def start(count, extra=()):
+        return subprocess.run(
+            ['busctl', '--user', 'call', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1',
+             'org.freedesktop.systemd1.Manager', 'StartTransientUnit', 'ssa(sv)a(sa(sv))', name, 'fail',
+             str(count), *properties, *extra, '0'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+
+    # Scopes before systemd 253 have no OOMPolicy and never stop on an OOM kill.
+    if start(7, ('OOMPolicy', 's', 'continue')).returncode != 0:
+        start(6).check_returncode()
     deadline = time.monotonic() + 3
     while True:
         for group in cgroup_paths():
@@ -574,13 +579,12 @@ def run(args):
 
     path = None
     try:
-        name = slice_name()
-        groups = cgroup_paths()
-        components = {part for group in groups for part in group.parts}
-        capture = {name.strip() for name in os.environ.get('JOBQ_CAPTURE', 'herdr.service,herdr-live.scope').split(',')}
-        if name in components or (args.auto is not None and not components.intersection(capture)):
+        if args.auto is not None and os.environ.get('HERDR_ENV') != '1':
             return execute(argv)
-        budget = Budget(name, groups)
+        groups = cgroup_paths()
+        budget = Budget(groups)
+        if any(budget.name in group.parts for group in groups):
+            return execute(argv)
         state = State()
         wait = number(setting(args.wait, 'JOBQ_WAIT', budget.config.get('wait', 240)), '대기 시간')
         cwd = Path.cwd()
