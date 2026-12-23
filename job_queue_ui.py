@@ -98,9 +98,11 @@ def fmt_duration(value):
 
 
 def result_text(item):
-    rc = int(num(item.get("rc")))
     if item.get("oom"):
         return "OOM 종료(메모리 부족)"
+    if item.get("rc") is None:
+        return "종료"
+    rc = int(num(item["rc"]))
     if rc == 0:
         return "성공"
     if rc > 128:
@@ -452,11 +454,13 @@ class Queue:
         if running:
             spacer()
             head([("실행 중 (%d)" % len(running), None, 0), ("창", 16, 1),
-                  ("현재 / 예상", 12, 2), ("경과", 9, 0)])
+                  ("현재 / 예상", 14, 2), ("경과", 9, 0)])
             for job in running:
-                cols = [(s(job.get("label")) or s(job.get("command")), None, 0),
+                name = self.jobq.auto_prefix(job) + (s(job.get("label")) or s(job.get("command")))
+                cap = "≤" if job.get("auto") else ""
+                cols = [(name, None, 0),
                         (self.pane_label(job.get("pane")), 16, 1),
-                        ("%s / %s" % (fmt_size(job.get("current")), fmt_size(job.get("est"))), 12, 2),
+                        ("%s / %s%s" % (fmt_size(job.get("current")), cap, fmt_size(job.get("est"))), 14, 2),
                         (fmt_duration(job.get("elapsed")), 9, 0)]
                 row(cols, s(job.get("id")))
         if waiting:

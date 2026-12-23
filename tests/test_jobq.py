@@ -305,6 +305,53 @@ class QueueScopeTests(QueueSandbox):
         self.assertFalse(base.with_suffix(".ready").exists())
         self.assertEqual(self.status()["waiting"], [])
 
+    def test_statistics_tell_waits_timeouts_and_kills_apart(self):
+        self.set_memory(152)
+        first, a = self.start_hold("first", "120M")
+        self.ready(a)
+        late, _ = self.start_hold("late", "120M", wait=1)
+        self.finish(late, 75)
+        waiter, b = self.start_hold("waiter", "120M")
+        dropped, _ = self.start_hold("dropped", "120M")
+        dead, _ = self.start_hold("dead", "120M")
+        for label in ("waiter", "dropped", "dead"):
+            self.job("waiting", label)
+        self.cli("cancel", self.job("waiting", "dropped")["id"])
+        self.finish(dropped, 130)
+        dead.kill()
+        self.finish(dead, -signal.SIGKILL)
+        time.sleep(1.1)
+        self.release(a)
+        self.finish(first)
+        self.ready(b)
+        self.release(b)
+        self.finish(waiter)
+        with (self.state / "log.jsonl").open("a") as log:
+            log.write("{broken\n")
+        data = json.loads(self.cli("stats", "--json").stdout)
+        self.assertEqual({k: data[k] for k in ("jobs", "done", "timeout", "cancelled", "killed", "waited")},
+                         {"jobs": 5, "done": 2, "timeout": 1, "cancelled": 1, "killed": 1, "waited": 3})
+        self.assertGreaterEqual(data["wait_max"], 1)
+        self.assertEqual(data["estimates"]["given"]["jobs"], 1)
+        self.assertEqual(self.cli("stats", "--days", "0").stdout.count("\n"), 1)
+
+    def test_blender_scripts_do_not_share_an_estimate(self):
+        blender = self.root / "blender"
+        blender.write_text("#!/bin/sh\nsleep 1.2\n")
+        blender.chmod(0o755)
+        self.set_memory(4096, total=8192)
+        options = ("-b", "--python-exit-code", "1", "-P")
+        self.cli("run", "--", str(blender), *options, "build.py")
+        self.cli("pause")
+        sources = {}
+        for script in ("build.py", "verify.py"):
+            child = self.start(script, str(blender), *options, script)
+            ticket = self.state / "jobs" / (self.job("waiting", script)["id"] + ".json")
+            sources[script] = json.loads(ticket.read_text())["est_from"]
+            self.cli("cancel", ticket.stem)
+            self.finish(child, 130)
+        self.assertEqual(sources, {"build.py": "history", "verify.py": "default"})
+
     def test_cancel_waiting_and_running_jobs(self):
         self.set_memory(152)
         runner, a = self.start_hold("running", "120M")

@@ -8,7 +8,7 @@
 
 When RAM and swap both pass 90%, `systemd-oomd` kills the whole Herdr server cgroup, and every pane with it. A few parallel `cargo`, `zig`, `blender`, `bun` or `npm` runs started by agents are enough to get there. This queue makes heavy commands wait until enough memory is free, then runs each one in its own capped transient systemd scope under `herdr-jobs.slice`. Agents themselves are never moved, limited or killed.
 
-The queue works without the Herdr server and without a daemon: every hooked command calls `jobq.py` itself.
+The queue works without the Herdr server and without a daemon: every hooked command calls `jobq.py` itself. An optional guard can also catch heavy work that bypasses the queue.
 
 ## How a job is admitted
 
@@ -65,7 +65,25 @@ Not hooked: `npx`, `./gradlew`, and tools from nvm or fnm, which switch versions
 jobq run --est 3G -- ./gradlew assembleDebug
 ```
 
-`jobq` here is `/usr/bin/python3 ~/.local/lib/herdr-job-queue/jobq.py`. `jobq run` accepts `--est`, `--max`, `--wait`, `--label` and `--auto TOOL`. Other commands: `status [--json]`, `cancel ID`, `promote ID`, `pause`, `resume`.
+`jobq` here is `/usr/bin/python3 ~/.local/lib/herdr-job-queue/jobq.py`. `jobq run` accepts `--est`, `--max`, `--wait`, `--label` and `--auto TOOL`. Other commands: `status [--json]`, `stats [--days N] [--json]`, `cancel ID`, `promote ID`, `pause`, `resume`.
+
+`jobq stats` summarizes the last seven days: how many jobs had to wait and for how long, how many gave up, were cancelled or were killed, and how close the estimates were to the real peaks.
+
+## Optional guard for work outside the queue
+
+The guard is off by default. On a cgroup v2 host with a systemd user manager, install the queue and then run:
+
+```sh
+/usr/bin/python3 install.py guard-on
+/usr/bin/python3 install.py status
+/usr/bin/python3 install.py guard-off
+```
+
+The guard scans the cgroups of your Herdr servers. It moves heavy processes and groups of smaller child processes that reach `enroll` into their own capped scopes in the jobs slice. This includes commands that do not use a shim, commands run with `JOBQ_BYPASS=1`, and heavy work launched by an agent. It does not move, cap, pause or kill the agents, Herdr, or interactive shells. If an agent inherits an automatic scope from its parent, the guard moves it and its subtree back to the source cgroup.
+
+When available memory falls below `pause_below`, the guard pauses the newest eligible automatic job, provided another eligible automatic job or a queued job keeps running. It resumes paused work when memory rises above `resume_above`, when there would otherwise be no work running, or when `pause_limit` is reached. Language servers, editors, TCP listeners and programs connected to X11 or Wayland may be capped but are not paused. The socket checks need `ss`; if the guard cannot check whether a job is safe to pause, it leaves it running. Pausing does not release memory, and tool timeouts keep running while a job is paused.
+
+Automatic jobs appear as `[자동]` (automatic) or `[자동·멈춤]` (automatic, paused) in the popup and in `jobq status`. They show current usage and the cap rather than an estimate. `jobq cancel ID` thaws an automatic job before stopping it. `jobq stats` counts automatic jobs, OOMs and pauses separately. Stopping the guard thaws automatic jobs but does not remove their scopes or caps; `install.py install` restarts an already running guard, and `uninstall` turns it off.
 
 ## Environment variables
 
@@ -98,6 +116,16 @@ slice = "herdr-jobs.slice"  # systemd user slice that holds the jobs
 [tools.cargo]
 est = "3G"
 max = "8G"
+
+[guard]
+enroll = "300M"       # usage at which an unqueued job is moved
+max = "6G"            # per-job cap, also bounded by the slice's memory cap
+interval = 0.5        # seconds between scans
+pause_below = "2G"    # pause eligible jobs below this much available RAM
+resume_above = "3G"   # resume jobs above this much available RAM
+pause_limit = 240     # maximum pause in seconds; also the cooldown after a timed resume
+agents = []           # extra agent process names that must never be captured
+keep = []             # extra process names that may be capped, but not paused
 ```
 
 `[tools.X]` sets the default `est` and `max` for tool `X`.
@@ -115,4 +143,4 @@ herdr plugin unlink zerodice0.job-queue
 
 ## Limits
 
-The queue only controls the commands it runs. Memory used by the agents themselves, and by commands that are not hooked, is not controlled, so `systemd-oomd` can still kill the Herdr server when those use too much. A queued job also cannot know its real memory use in advance: a wrong estimate lets too many jobs start or makes jobs wait for nothing.
+Without the guard, the queue only controls the commands it runs. With the guard, very fast memory growth can still go undetected between scans, and memory allocated before a move stays charged to Herdr. An automatic job killed at its cap does not receive a `jobq` message of its own; check the popup or statistics. Neither feature limits the agents or changes `systemd-oomd`, so it can still kill the Herdr server. A queued job also cannot know its real memory use in advance: a wrong estimate lets too many jobs start or makes jobs wait for nothing.

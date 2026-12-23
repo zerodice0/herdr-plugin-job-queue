@@ -30,6 +30,9 @@ DEFAULT_TOOLS = {
 }
 ACTIVE = ('starting', 'running')
 SETTLED_SECONDS = 600
+LOG_BYTES = 4 * MIB
+OUTCOMES = ('done', 'timeout', 'cancelled', 'killed', 'auto')
+AUTO_SCOPE = re.compile(r'jobq-auto-([0-9a-f]{12})\.scope')
 SIGNALS = (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP)
 INTERNAL_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 
@@ -137,13 +140,34 @@ def valid_time(value):
     return type(value) in (int, float) and 0 <= value < math.inf
 
 
+def auto_scope(job_id):
+    return f'jobq-auto-{job_id}.scope'
+
+
+def auto_frozen(path):
+    value = optional_text(path / 'cgroup.freeze')
+    return None if value is None else value.strip() == '1'
+
+
+def valid_auto(job, job_id):
+    return (job.get('id') == job_id and AUTO_SCOPE.fullmatch(auto_scope(job_id)) is not None
+            and all(isinstance(job.get(key), str) for key in ('label', 'command', 'cwd', 'pane'))
+            and all(type(job.get(key)) is int for key in ('pid', 'starttime', 'max', 'peak'))
+            and job['pid'] > 0 and job['starttime'] > 0 and job['max'] > 0 and job['peak'] >= 0
+            and valid_time(job.get('started'))
+            and (job.get('paused_at') is None or valid_time(job['paused_at'])))
+
+
 class State:
     def __init__(self):
         self.root = Path(os.environ.get('JOBQ_STATE_DIR') or
                          Path.home() / '.local/state/herdr/plugins' / PLUGIN).expanduser()
         self.jobs = self.root / 'jobs'
+        self.auto = self.root / 'auto'
+        self.guard_lock = self.root / 'guard.lock'
         self.history = self.root / 'history.json'
         self.recent = self.root / 'recent.json'
+        self.log = self.root / 'log.jsonl'
 
     @contextmanager
     def locked(self):
@@ -159,14 +183,59 @@ class State:
         jobs = []
         for path in self.jobs.glob('*.json'):
             job = load_json(path, {})
-            if valid_ticket(job, path.stem) and process_start(job['pid']) == job['starttime']:
+            valid = valid_ticket(job, path.stem)
+            if valid and process_start(job['pid']) == job['starttime']:
                 jobs.append(job)
-            else:
-                path.unlink(missing_ok=True)
+                continue
+            path.unlink(missing_ok=True)
+            if valid:
+                # Only a killed runner leaves its ticket; when it died is unknown.
+                self.append(job, 'killed')
         return jobs
+
+    def append(self, job, outcome, **extra):
+        """Add one finished job to the log that ``stats`` reads. Call it with the lock held."""
+        entry = dict(ended_at=time.time(), outcome=outcome, state=job['state'], tool=job.get('tool', ''),
+                     label=job['label'], command=job['command'][:200], cwd=job['cwd'], est=job['est'],
+                     est_from=job.get('est_from', ''), max=job['max'], **extra)
+        try:
+            if self.log.exists() and self.log.stat().st_size > LOG_BYTES:
+                self.log.replace(self.log.with_suffix('.old.jsonl'))
+            with self.log.open('a', encoding='utf-8') as dest:
+                dest.write(json.dumps(entry, separators=(',', ':')) + '\n')
+        except OSError:
+            pass  # statistics must never stop a job
+
+    def entries(self, since):
+        for path in (self.log.with_suffix('.old.jsonl'), self.log):
+            for line in (optional_text(path) or '').splitlines():
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(entry, dict) and entry.get('outcome') in OUTCOMES
+                        and valid_time(entry.get('ended_at')) and entry['ended_at'] >= since):
+                    yield entry
 
     def paused(self):
         return (self.root / 'paused').exists()
+
+    def guard_running(self):
+        try:
+            with self.guard_lock.open('rb') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+        except FileNotFoundError:
+            pass
+        return False
+
+    def auto_tickets(self):
+        for path in self.auto.glob('*.json'):
+            job = load_json(path, {})
+            if valid_auto(job, path.stem):
+                yield job
 
     def record(self, result, key, history_peak):
         if history_peak is not None:
@@ -191,6 +260,16 @@ def waiting_jobs(jobs):
 
 def scope_name(job):
     return f"jobq-{job['id']}.scope"
+
+
+def subject(tool, args):
+    """Name what a command works on; jobs with the same subject share their past peaks."""
+    if tool == 'blender':
+        blend = next((arg for arg in args if arg.endswith('.blend')), '')
+        script = next((args[i + 1] for i, arg in enumerate(args[:-1])
+                       if arg in ('-P', '--python', '--python-expr', '--python-text')), '')
+        return ' '.join(filter(None, (blend, script)))
+    return next((arg for arg in args if not arg.startswith('-')), '')
 
 
 class Budget:
@@ -290,11 +369,13 @@ class Budget:
         est_default = size(tool_config.get('est', est_default))
         max_default = size(tool_config.get('max', max_default))
         estimate = max(256 * MIB, max(history) * 6 // 5) if history else est_default
-        estimate = size(setting(args.est, 'JOBQ_EST', estimate))
+        given = setting(args.est, 'JOBQ_EST', None)
+        source = 'given' if given is not None else 'history' if history else 'default'
+        estimate = estimate if given is None else size(given)
         cap = min(slice_max, size(setting(args.max, 'JOBQ_MAX', max(max_default, estimate * 3 // 2))))
         if not estimate or not cap:
             raise ValueError('메모리 예상량과 상한은 0보다 커야 합니다.')
-        return min(estimate, cap, slice_max * 4 // 5), cap
+        return min(estimate, cap, slice_max * 4 // 5), cap, source
 
 
 def snapshot():
@@ -317,42 +398,90 @@ def snapshot():
             running.append(dict(((name, job[name]) for name in public), current=used,
                                 peak=max(job['peak'], used) if job['state'] == 'running' else 0,
                                 elapsed=max(0, now - job['started']) if job['state'] == 'running' else 0))
+        for job in state.auto_tickets():
+            name = auto_scope(job['id'])
+            path = budget.path / name
+            frozen = auto_frozen(path)
+            if frozen is not None:
+                used = cgroup_used(path)
+                running.append(dict(((key, job[key]) for key in public if key != 'est'),
+                                    auto=True, paused=frozen, est=job['max'], current=used,
+                                    peak=max(job['peak'], used), elapsed=max(0, now - job['started'])))
         for position, job in enumerate(waiting_jobs(jobs), 1):
             waiting.append(dict(((name, job[name]) for name in public), position=position,
                                 waited=max(0, now - job['enqueued']),
                                 reason=budget.reason(job, position, paused, memory)))
         try:
             for entry in sorted(budget.path.iterdir()):
-                if (entry.name not in active_units and entry.suffix in ('.scope', '.service', '.slice')
+                if (entry.name not in active_units and not AUTO_SCOPE.fullmatch(entry.name)
+                        and entry.suffix in ('.scope', '.service', '.slice')
                         and entry.is_dir()):
                     other.append({'unit': entry.name, 'current': cgroup_used(entry)})
         except FileNotFoundError:
             pass
         recent = [row for row in load_json(state.recent, [])[:50] if valid_result(row)]
     return {'version': 1, 'paused': paused, 'memory': memory, 'running': running,
-            'waiting': waiting, 'other_units': other, 'recent': recent}
+            'waiting': waiting, 'other_units': other, 'recent': recent,
+            'guard': {'running': state.guard_running()}}
 
 
 def valid_result(row):
     return (isinstance(row, dict)
             and all(isinstance(row.get(key), str) for key in ('label', 'command', 'cwd'))
-            and type(row.get('peak')) is int and row['peak'] >= 0 and type(row.get('rc')) is int
+            and type(row.get('peak')) is int and row['peak'] >= 0
+            and 'rc' in row and (row['rc'] is None or type(row['rc']) is int)
             and type(row.get('oom')) is bool and valid_time(row.get('seconds')) and valid_time(row.get('ended_at')))
+
+
+def statistics(days):
+    """Summarize the log: how often jobs waited, for how long, and how good the estimates were."""
+    entries = list(State().entries(time.time() - days * 86400))
+    automatic = [e for e in entries if e['outcome'] == 'auto']
+    count = {name: sum(1 for e in entries if e['outcome'] == name) for name in OUTCOMES if name != 'auto'}
+    waits = sorted(e['waited'] for e in entries if e['outcome'] != 'auto'
+                   and e.get('blocked') is True and valid_time(e.get('waited')))
+    done = [e for e in entries if e['outcome'] == 'done']
+    ratios = {}
+    for entry in done:
+        # A run of a second or less is sampled too rarely to say anything about its peak.
+        if (valid_time(entry.get('seconds')) and entry['seconds'] > 1 and type(entry.get('peak')) is int
+                and entry['peak'] > 0 and type(entry.get('est')) is int and entry['est'] > 0):
+            ratios.setdefault(entry.get('est_from'), []).append(entry['peak'] / entry['est'])
+    return {
+        'version': 1, 'days': days, 'since': min((e['ended_at'] for e in entries), default=None),
+        'jobs': len(entries) - len(automatic), **count, 'oom': sum(1 for e in done if e.get('oom') is True),
+        'auto': len(automatic), 'auto_oom': sum(1 for e in automatic if e.get('oom') is True),
+        'auto_paused': sum(1 for e in automatic if e.get('paused') is True),
+        'auto_paused_seconds': sum(e['paused_seconds'] for e in automatic if valid_time(e.get('paused_seconds'))),
+        'waited': len(waits), 'wait_total': sum(waits),
+        'wait_median': waits[len(waits) // 2] if waits else 0, 'wait_max': waits[-1] if waits else 0,
+        'estimates': {str(name): {
+            'jobs': len(values), 'median': sorted(values)[len(values) // 2],
+            'over': sum(1 for v in values if v > 1), 'under_half': sum(1 for v in values if v < 0.5),
+        } for name, values in ratios.items()},
+    }
 
 
 def cancel(job_id):
     state = State()
     with state.locked():
         job = next((j for j in state.tickets() if j['id'] == job_id), None)
-        if job is None or job.get('cancelled'):
+        if job is None:
+            if not AUTO_SCOPE.fullmatch(auto_scope(job_id)):
+                return False
+            auto = load_json(state.auto / f'{job_id}.json', {})
+            if not valid_auto(auto, job_id):
+                return False
+            from guard import cancel_auto
+            return cancel_auto(auto, Budget(cgroup_paths()))
+        if job.get('cancelled'):
             return False
         if job['state'] != 'running':
             job['cancelled'] = True
             save_json(state.path(job_id), job)
             return True
     if job['scoped']:
-        return subprocess.run(['systemctl', '--user', 'stop', '--no-block', scope_name(job)],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+        return stop_scope(scope_name(job))
     try:
         with_pidfd = hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal')
         if with_pidfd:
@@ -370,6 +499,11 @@ def cancel(job_id):
         return True
     except ProcessLookupError:
         return False
+
+
+def stop_scope(name):
+    return subprocess.run(['systemctl', '--user', 'stop', '--no-block', name],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3).returncode == 0
 
 
 def promote(job_id):
@@ -396,6 +530,7 @@ def set_paused(paused):
 
 def claim(state, path, job, budget, wait):
     since = time.monotonic()
+    job['blocked'] = False
     deadline = since + wait
     next_notice = since + 2
     reason = None
@@ -407,19 +542,22 @@ def claim(state, path, job, budget, wait):
                 raise ValueError('대기열에서 작업을 찾을 수 없습니다.')
             if ticket.get('cancelled'):
                 path.unlink()
+                state.append(job, 'cancelled', blocked=job['blocked'], waited=time.monotonic() - since)
                 message('대기 중인 작업을 취소했습니다. 명령은 실행하지 않았습니다.')
                 return 130
             if reason is not None and time.monotonic() >= deadline:
                 path.unlink()
+                state.append(job, 'timeout', blocked=True, waited=time.monotonic() - since, reason=reason)
                 break
             memory = budget.limits()
             budget.measure(jobs, memory)
             position = next(i for i, j in enumerate(waiting_jobs(jobs), 1) if j['id'] == job['id'])
             reason = budget.reason(job, position, state.paused(), memory)
             if not reason:
-                job['state'] = 'starting'
+                job.update(state='starting', waited=time.monotonic() - since)
                 save_json(path, job)
                 return 0
+            job['blocked'] = True
         now = time.monotonic()
         if next_notice <= now < deadline:
             message(f'대기 순번은 {position}번입니다. {human_size(job["est"])}가 필요하며 '
@@ -432,16 +570,17 @@ def claim(state, path, job, budget, wait):
     return 75
 
 
-def move_to_scope(job, budget):
-    name = scope_name(job)
+def start_scope(name, pid, slice_name, cap, title, *, before_start=None):
     # systemd rejects a description with invalid UTF-8 or control characters.
-    title = ''.join(c if c.isprintable() else ' ' for c in job['label'] or job['command'])[:80]
-    properties = ['PIDs', 'au', '1', str(job['pid']), 'Slice', 's', budget.name,
-                  'Description', 's', f'jobq: {title}', 'MemoryMax', 't', str(job['max']),
-                  'MemorySwapMax', 't', str(min(2 * GIB, job['max'] // 2)),
+    title = ''.join(c if c.isprintable() else ' ' for c in title)[:80]
+    properties = ['PIDs', 'au', '1', str(pid), 'Slice', 's', slice_name,
+                  'Description', 's', title, 'MemoryMax', 't', str(cap),
+                  'MemorySwapMax', 't', str(min(2 * GIB, cap // 2)),
                   'CollectMode', 's', 'inactive-or-failed']
 
     def start(count, extra=()):
+        if before_start is not None:
+            before_start()
         return subprocess.run(
             ['busctl', '--user', 'call', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1',
              'org.freedesktop.systemd1.Manager', 'StartTransientUnit', 'ssa(sv)a(sa(sv))', name, 'fail',
@@ -451,6 +590,11 @@ def move_to_scope(job, budget):
     # Scopes before systemd 253 have no OOMPolicy and never stop on an OOM kill.
     if start(7, ('OOMPolicy', 's', 'continue')).returncode != 0:
         start(6).check_returncode()
+
+
+def move_to_scope(job, budget):
+    name = scope_name(job)
+    start_scope(name, job['pid'], budget.name, job['max'], f"jobq: {job['label'] or job['command']}")
     deadline = time.monotonic() + 3
     while True:
         for group in cgroup_paths():
@@ -499,6 +643,7 @@ def run_child(argv, state, path, job, key, budget, warn):
         with state.locked():
             ticket = load_json(path, {})
             if ticket.get('cancelled'):
+                state.append(job, 'cancelled', blocked=job['blocked'], waited=job['waited'])
                 message('대기 중인 작업을 취소했습니다. 명령은 실행하지 않았습니다.')
                 return 130
             job.update(state='running', started=time.time(), scoped=scope is not None, current=0, peak=0)
@@ -551,6 +696,8 @@ def run_child(argv, state, path, job, key, budget, warn):
         try:
             with state.locked():
                 state.record(result, key, history_peak)
+                state.append(job, 'done', blocked=job['blocked'], waited=job['waited'], peak=peak,
+                             rc=rc, oom=oom, seconds=elapsed)
         except INTERNAL_ERRORS:
             warn('완료한 작업의 실행 기록을 저장하지 못했습니다.')
         return rc
@@ -590,20 +737,19 @@ def run(args):
         cwd = Path.cwd()
         project = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd)
         tool = args.auto if args.auto is not None else Path(argv[0]).name
-        subcommand = next((arg for arg in argv[1:] if not arg.startswith('-')), '')
-        key = json.dumps([tool, subcommand, str(project)])
+        key = json.dumps([tool, subject(tool, argv[1:]), str(project)])
         pid = os.getpid()
         with state.locked():
             state.tickets()
             memory = budget.limits()
             peaks = peaks_for(load_json(state.history, {}).get(key, []))
-            estimate, cap = budget.tool_sizes(tool, args, peaks, memory['slice_max'])
+            estimate, cap, source = budget.tool_sizes(tool, args, peaks, memory['slice_max'])
             job_id = os.urandom(6).hex()
             while state.path(job_id).exists():
                 job_id = os.urandom(6).hex()
             path = state.path(job_id)
             job = dict(id=job_id, pid=pid, starttime=process_start(pid), enqueued=time.time(), priority=0,
-                       state='waiting', est=estimate, max=cap, cwd=str(cwd),
+                       state='waiting', tool=tool, est=estimate, est_from=source, max=cap, cwd=str(cwd),
                        pane=os.environ.get('HERDR_PANE_ID', ''), label=args.label or '',
                        command=shlex.join([tool, *argv[1:]]))
             save_json(path, job)
@@ -652,17 +798,25 @@ def human_size(value):
     return f'{value}B'
 
 
+def auto_prefix(job):
+    if job.get('auto'):
+        return '[자동·멈춤] ' if job.get('paused') else '[자동] '
+    return ''
+
+
 def show_status(data):
     memory = data['memory']
     print(f"대기열: {'일시 정지' if data['paused'] else '동작 중'} | "
           f"할당 가능: {human_size(memory['admittable'])} | "
           f"슬라이스: {human_size(memory['slice_used'])}/{human_size(memory['slice_max'])} | "
-          f"스왑: {human_size(memory['swap_used'])}/{human_size(memory['swap_total'])}")
+          f"스왑: {human_size(memory['swap_used'])}/{human_size(memory['swap_total'])} | "
+          f"자동 감시: {'동작 중' if data['guard']['running'] else '꺼짐'}")
     if data['running'] or data['waiting']:
         print('상태\tID\t작업\t현재 / 필요\t경과\t대기 사유')
         for row in data['running']:
-            print(f"실행\t{row['id']}\t{row['label'] or row['command'][:60]}\t{human_size(row['current'])} / "
-                  f"{human_size(row['est'])}\t{row['elapsed']:.0f}초")
+            cap = '≤' if row.get('auto') else ''
+            print(f"실행\t{row['id']}\t{auto_prefix(row)}{row['label'] or row['command'][:60]}\t"
+                  f"{human_size(row['current'])} / {cap}{human_size(row['est'])}\t{row['elapsed']:.0f}초")
         for row in data['waiting']:
             print(f"대기 {row['position']}\t{row['id']}\t{row['label'] or row['command'][:60]}\t- / {human_size(row['est'])}"
                   f"\t{row['waited']:.0f}초\t{row['reason']}")
@@ -670,6 +824,24 @@ def show_status(data):
         print('실행하거나 대기 중인 작업이 없습니다.')
     for row in data['other_units']:
         print(f"외부 유닛\t{row['unit']}\t{human_size(row['current'])}")
+
+
+def show_statistics(data):
+    if not data['jobs'] and not data['auto']:
+        print(f"최근 {data['days']:g}일 동안 기록된 작업이 없습니다.")
+        return
+    since = time.strftime('%Y-%m-%d %H:%M', time.localtime(data['since']))
+    print(f"최근 {data['days']:g}일의 작업 {data['jobs']}개 (첫 기록: {since})")
+    print(f"완료 {data['done']} | 시간 초과 {data['timeout']} | 취소 {data['cancelled']} | "
+          f"강제 종료 {data['killed']} | 상한 초과 {data['oom']}")
+    print(f"메모리를 기다린 작업 {data['waited']}개 | 대기 합계 {data['wait_total']:.0f}초 | "
+          f"중앙값 {data['wait_median']:.0f}초 | 최대 {data['wait_max']:.0f}초")
+    print(f"자동 작업 {data['auto']}개 | 상한 초과 {data['auto_oom']}개 | "
+          f"일시 정지 {data['auto_paused']}개 | 정지 합계 {data['auto_paused_seconds']:.0f}초")
+    names = {'given': '직접 지정', 'history': '이전 기록', 'default': '기본값'}
+    for name, row in data['estimates'].items():
+        print(f"예상량({names.get(name, name)}) {row['jobs']}개 | 실제/예상 중앙값 {row['median']:.0%} | "
+              f"예상 초과 {row['over']}개 | 예상의 절반 미만 {row['under_half']}개")
 
 
 class Parser(argparse.ArgumentParser):
@@ -691,6 +863,9 @@ def main():
     runner.add_argument('argv', metavar='명령', nargs=argparse.REMAINDER)
     status = commands.add_parser('status', help='대기열 상태를 표시합니다.')
     status.add_argument('--json', action='store_true', help='상태를 JSON으로 표시합니다.')
+    stats = commands.add_parser('stats', help='대기 시간과 예상 정확도를 요약합니다.')
+    stats.add_argument('--days', type=float, default=7, metavar='일', help='요약할 기간입니다. 기본값은 7일입니다.')
+    stats.add_argument('--json', action='store_true', help='요약을 JSON으로 표시합니다.')
     commands.add_parser('cancel', help='작업을 취소합니다.').add_argument('id', metavar='작업 ID')
     commands.add_parser('promote', help='대기 중인 작업을 맨 앞으로 이동합니다.').add_argument('id', metavar='작업 ID')
     commands.add_parser('pause', help='새 작업의 시작을 일시 정지합니다.')
@@ -707,6 +882,9 @@ def main():
                 print(json.dumps(data))
             else:
                 show_status(data)
+        elif args.operation == 'stats':
+            data = statistics(number(args.days, '기간'))
+            print(json.dumps(data)) if args.json else show_statistics(data)
         elif args.operation in ('pause', 'resume'):
             set_paused(args.operation == 'pause')
         elif not (cancel if args.operation == 'cancel' else promote)(args.id):

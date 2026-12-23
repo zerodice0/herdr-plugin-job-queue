@@ -19,6 +19,12 @@ print(json.dumps({"jobq": sys.argv[1:]}), flush=True)
 argv = sys.argv[sys.argv.index("--") + 1:]
 os.execv(argv[0], argv)
 """
+SYSTEMCTL = f"""#!{PYTHON}
+import json, os, sys
+with open(os.environ["JOBQ_TEST_SYSTEMCTL"], "a") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+"""
+GUARD_UNIT = "herdr-job-queue-guard.service"
 
 
 class InstallTests(unittest.TestCase):
@@ -45,10 +51,16 @@ class InstallTests(unittest.TestCase):
         (self.bin / "zig").symlink_to("../later/zig-real")
         self.make_tool(self.later / "npm", 0o755)
 
+        self.systemctl_log = self.home / "systemctl.log"
+        fake = self.helpers / "systemctl"
+        fake.write_text(SYSTEMCTL)
+        fake.chmod(0o755)
+        self.unit = self.home / "config/systemd/user" / GUARD_UNIT
+
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("JOBQ_")}
         self.env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "config"),
                         XDG_STATE_HOME=str(self.home / "state"), JOBQ_BIN_DIR=str(self.bin),
-                        JOBQ_LIB_DIR=str(self.lib), PATH=os.pathsep.join(
+                        JOBQ_LIB_DIR=str(self.lib), JOBQ_TEST_SYSTEMCTL=str(self.systemctl_log), PATH=os.pathsep.join(
                             map(str, (self.bin, self.later, self.helpers))))
 
     def make_tool(self, path, mode):
@@ -149,6 +161,50 @@ class InstallTests(unittest.TestCase):
         (self.lib / "jobq.py").unlink()
         self.assert_tool("cargo", ("build", "two words", ""), False)
         self.assert_tool("bun", ("test", "foo", ""), False)
+
+    def systemctl_calls(self):
+        return [json.loads(line) for line in self.systemctl_log.read_text().splitlines()]
+
+    def test_guard_is_opt_in_and_managed_with_the_install(self):
+        self.install("install")
+        self.assertTrue((self.lib / "guard.py").is_file())
+        self.assertFalse(self.unit.exists())
+        self.assertFalse(self.systemctl_log.exists())
+
+        self.install("guard-on")
+        unit = self.unit.read_text()
+        for line in (f'ExecStart={PYTHON} "{self.lib}/guard.py" run',
+                     f'ExecStopPost={PYTHON} "{self.lib}/guard.py" thaw',
+                     'Restart=always', 'RestartSec=1', 'StartLimitIntervalSec=0', 'WantedBy=default.target'):
+            self.assertIn(line, unit.splitlines())
+        self.assertEqual(self.systemctl_calls(), [
+            ["--user", "daemon-reload"], ["--user", "enable", "--now", GUARD_UNIT]])
+        self.assertIn("실행 중", self.install("status").stdout)
+        self.install("install")
+        self.assertEqual(self.systemctl_calls()[-1], ["--user", "try-restart", GUARD_UNIT])
+
+        self.install("guard-off")
+        self.assertEqual(self.systemctl_calls()[-2:], [
+            ["--user", "disable", "--now", GUARD_UNIT], ["--user", "daemon-reload"]])
+        self.assertFalse(self.unit.exists())
+        self.assertTrue((self.lib / "guard.py").is_file())
+        self.install("guard-on")
+        self.install("uninstall")
+        self.assertFalse(self.unit.exists())
+        self.assertFalse((self.lib / "guard.py").exists())
+        self.assertEqual(self.systemctl_calls()[-2:], [
+            ["--user", "disable", "--now", GUARD_UNIT], ["--user", "daemon-reload"]])
+
+    def test_guard_never_overwrites_a_foreign_unit(self):
+        self.install("install")
+        self.unit.parent.mkdir(parents=True)
+        self.unit.write_text("unmanaged service\n")
+        for action in ("guard-on", "guard-off"):
+            result = subprocess.run((PYTHON, str(REPO / "install.py"), action),
+                                    cwd=self.home, env=self.env, capture_output=True, text=True, timeout=8)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.unit.read_text(), "unmanaged service\n")
+        self.assertFalse(self.systemctl_log.exists())
 
     def test_dry_run_touches_nothing(self):
         before = self.files()
