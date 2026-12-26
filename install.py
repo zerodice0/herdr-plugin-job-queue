@@ -221,11 +221,7 @@ def guard_unit_owned():
     return not UNIT_PATH.is_symlink() and marked(UNIT_PATH, GUARD_MARKER)
 
 
-def guard_on():
-    if os.path.lexists(UNIT_PATH) and not guard_unit_owned():
-        raise InstallError(f"관리하는 서비스 파일이 아니므로 덮어쓰지 않습니다: {UNIT_PATH}")
-    if not (RUNTIME.is_file() and GUARD.is_file()):
-        raise InstallError("자동 감시를 켜기 전에 install.py install을 실행하세요.")
+def write_guard_unit():
     arg = str(GUARD).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
     arg = "".join(c if ord(c) >= 32 and ord(c) != 127 else f"\\x{ord(c):02x}" for c in arg)
     UNIT_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -235,8 +231,7 @@ Description=Herdr job queue guard
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=/usr/bin/python3 \"{arg}\" run
-ExecStopPost=/usr/bin/python3 \"{arg}\" thaw
+ExecStart=/usr/bin/python3 \"{arg}\"
 Restart=always
 RestartSec=1
 
@@ -245,6 +240,14 @@ WantedBy=default.target
 """
     atomic_write(UNIT_PATH, unit.encode(errors="surrogateescape"), 0o644)
     systemctl("daemon-reload")
+
+
+def guard_on():
+    if os.path.lexists(UNIT_PATH) and not guard_unit_owned():
+        raise InstallError(f"관리하는 서비스 파일이 아니므로 덮어쓰지 않습니다: {UNIT_PATH}")
+    if not (RUNTIME.is_file() and GUARD.is_file()):
+        raise InstallError("자동 감시를 켜기 전에 install.py install을 실행하세요.")
+    write_guard_unit()
     systemctl("enable", "--now", GUARD_UNIT)
     print("자동 감시를 켰습니다.")
 
@@ -306,6 +309,7 @@ def execute(action, dry_run):
         GUARD.unlink(missing_ok=True)
         MANIFEST.unlink(missing_ok=True)
     elif action == "install" and not dry_run and guard_unit_owned():
+        write_guard_unit()
         systemctl("try-restart", GUARD_UNIT)
     elif action == "status":
         print(f"자동 감시: {guard_status()}")

@@ -173,15 +173,17 @@ class InstallTests(unittest.TestCase):
 
         self.install("guard-on")
         unit = self.unit.read_text()
-        for line in (f'ExecStart={PYTHON} "{self.lib}/guard.py" run',
-                     f'ExecStopPost={PYTHON} "{self.lib}/guard.py" thaw',
-                     'Restart=always', 'RestartSec=1', 'StartLimitIntervalSec=0', 'WantedBy=default.target'):
+        for line in (f'ExecStart={PYTHON} "{self.lib}/guard.py"', 'Restart=always', 'RestartSec=1', 'StartLimitIntervalSec=0', 'WantedBy=default.target'):
             self.assertIn(line, unit.splitlines())
         self.assertEqual(self.systemctl_calls(), [
             ["--user", "daemon-reload"], ["--user", "enable", "--now", GUARD_UNIT]])
         self.assertIn("실행 중", self.install("status").stdout)
+        # An update replaces the unit too: the one of an older version may call a removed command.
+        self.unit.write_text(unit.replace('/guard.py"', '/guard.py" run'))
         self.install("install")
-        self.assertEqual(self.systemctl_calls()[-1], ["--user", "try-restart", GUARD_UNIT])
+        self.assertEqual(self.unit.read_text(), unit)
+        self.assertEqual(self.systemctl_calls()[-2:], [
+            ["--user", "daemon-reload"], ["--user", "try-restart", GUARD_UNIT]])
 
         self.install("guard-off")
         self.assertEqual(self.systemctl_calls()[-2:], [
